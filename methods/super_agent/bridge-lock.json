@@ -1,0 +1,6 @@
+{
+  "upstream_repository": "https://github.com/deepseek-ai/dsh-superagent-prototype",
+  "upstream_commit": "8c32a9dc5d72c033816c6a8110b37f40cf94fba4",
+  "patch": "patches/benchmark-bridge.patch",
+  "sha256": "14e3fef467941544e17fe9c2c5e2d0f4a9baae6a38fedb654978be6a77286bf3"
+}

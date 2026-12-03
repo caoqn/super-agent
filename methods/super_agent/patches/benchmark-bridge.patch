@@ -1,0 +1,323 @@
+diff --git a/cordis.patch.yml b/cordis.patch.yml
+index 5ada6dffe12e4afbacc97a7324ca0633d571c489..246f7addc20ad5dba4c4d12a36114edd59d5ad79 100644
+--- a/cordis.patch.yml
++++ b/cordis.patch.yml
+@@ -6,6 +6,9 @@
+       name: dsh-superagent
+     - id: dsh-superagent-github
+       name: dsh-superagent/github-watch
++    - id: dsh-superagent-benchmark
++      name: dsh-superagent/benchmark-watch
++      disabled: true
+     # Optional Feishu Source; requires configuring a bot CLI after enabling.
+     - id: dsh-superagent-feishu
+       name: dsh-superagent/feishu-watch
+diff --git a/package.json b/package.json
+index 6afd24bce2aebd6858e37d00aab4505a070bfce3..c5fedebfbe1f06e9563456a7db984b7caca1abb8 100644
+--- a/package.json
++++ b/package.json
+@@ -16,6 +16,7 @@
+     "./client": "./lib/client.js",
+     "./github-watch": "./lib/github-watch.js",
+     "./feishu-watch": "./lib/feishu-watch.js",
++    "./benchmark-watch": "./lib/benchmark-watch.js",
+     "./package.json": "./package.json",
+     "./locale/*.json": "./locale/*.json"
+   },
+diff --git a/src/app/api.ts b/src/app/api.ts
+index bc71d625db9ed7b02f4bb26af75b6c15ff132179..db609831351a51bcde2356d682470e28ab60a4f5 100644
+--- a/src/app/api.ts
++++ b/src/app/api.ts
+@@ -18,6 +18,7 @@ interface Paged { offset?: number; limit?: number }
+ type Delivery = 'injected' | 'pending'
+ 
+ export interface Api {
++  'POST benchmark/tasks': { body: { run_id: string; task_id: string; prompt: string }; response: { trigger_id: string; thread: string; result: string } }
+   'GET state': { response: StateView }
+   'GET overview': { response: OverviewView }
+   'GET search': { query: { q: string }; response: SearchView }
+diff --git a/src/app/http.ts b/src/app/http.ts
+index 13c0115e7b3fb10bb2ad10017d1463b2ee7bdf65..d03947158090ef49cca9ba12c5b8b904b15dc7cd 100644
+--- a/src/app/http.ts
++++ b/src/app/http.ts
+@@ -3,6 +3,8 @@ import type { Context } from '@deepseek-ai/cordis'
+ import type {} from '@deepseek-ai/dsh-host-webserver'
+ import type { IncomingMessage, ServerResponse } from 'node:http'
+ import { z } from 'zod'
++import { BenchmarkRequest, benchmarkTrigger } from '../sources/benchmark.ts'
++import type { Trigger, ReceiveResult } from '../core/index.ts'
+ import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type RouteParams } from './api.ts'
+ import { sourceSkills } from './context.ts'
+ import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
+@@ -51,6 +53,7 @@ export interface HttpHost {
+   links(): LinkTarget
+   ticketEnvironment(ticket: Ticket): Variable[]
+   checkSetup(): void
++  receive?(trigger: Trigger): ReceiveResult
+   requestPass(): void
+   models(): Promise<ModelCatalog>
+ }
+@@ -153,6 +156,19 @@ function routes(runtime: HttpHost): Routes {
+   const ticket = (id: string) => { if (!store.tickets.get(id)) throw new RouteError(404, 'Ticket not found'); return id }
+   const promptBody = (input: { body: (maxBytes?: number) => Promise<unknown> }) => input.body(4 * runtime.machine.promptMaxChars.get() + 4096)
+   return {
++    'POST benchmark/tasks': async ({ body }) => {
++      if (!runtime.configured() || !runtime.receive) throw new RouteError(400, 'SuperAgent setup is incomplete')
++      const source = runtime.sources.instance('benchmark')
++      if (!source?.enabled) throw new RouteError(400, 'Benchmark Source is disabled')
++      const trigger = benchmarkTrigger(BenchmarkRequest.parse(await body()))
++      if (!store.settings().policy.sources.benchmark?.allowed.some(actor => actor.id === 'runner')) {
++        throw new RouteError(400, 'Allow runner in the benchmark Source policy first')
++      }
++      const existing = store.triggers.get(trigger.id)
++      if (existing && existing.text !== trigger.text) throw new RouteError(400, 'Task ID already exists with a different prompt')
++      const result = runtime.receive(trigger)
++      return { trigger_id: trigger.id, thread: `benchmark:${trigger.meta.run_id}/${trigger.meta.task_id}`, result }
++    },
+     'GET state': () => stateView(runtime),
+     'GET overview': () => overview(views(runtime), runtime.health, policyVersion(store.settings()),
+       executorLoad(store, runtime.executor.activeCount()), runtime.setupProblem ?? runtime.feishuProblem),
+diff --git a/src/app/runtime.ts b/src/app/runtime.ts
+index a8cfe52df7b41611c4c4b1952f5dbd407c328d0e..a3eae661a9532924af5cb2d4bcc24fe3ca3ebcd7 100644
+--- a/src/app/runtime.ts
++++ b/src/app/runtime.ts
+@@ -223,6 +223,7 @@ export class Runtime extends Service implements SourceHost {
+       get deployment() { return setup.deployment },
+       get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },
+       configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),
++      receive: trigger => runtime.receive(trigger),
+       checkSetup: () => { setup.check() }, requestPass: () => { passes.request() }, models: () => this.ctx.sessionController.modelCatalog() }
+   }
+   /** Idempotent stop; concurrent or repeated calls share the same shutdown promise. */
+diff --git a/src/app/setup.ts b/src/app/setup.ts
+index a1d353f169ce9ece10de7990d9aa66901f6782a9..c118186ea0f7e8277def9d2f2ae37aeee81a687f 100644
+--- a/src/app/setup.ts
++++ b/src/app/setup.ts
+@@ -14,7 +14,7 @@ export interface SetupHost {
+ }
+ 
+ const setupFields = (settings: Settings) =>
+-  JSON.stringify(Object.entries(SETUP_FIELDS).map(([id, keys]) => keys.map(key => settings.sources[id]?.config[key] ?? '')))
++  JSON.stringify(Object.entries(SETUP_FIELDS).map(([id, keys]) => [settings.sources[id]?.enabled ?? true, ...keys.map(key => settings.sources[id]?.config[key] ?? '')]))
+ export const setupChanged = (before: Settings, after: Settings): boolean => setupFields(before) !== setupFields(after)
+ 
+ /**
+@@ -60,6 +60,7 @@ export class Setup {
+   /** Verify account CLIs for a modified source block before saving, ignoring setup errors belonging to other blocks. */
+   async checkAccounts(block: SettingsBlock, settings: Settings): Promise<void> {
+     const { machine } = this.host
++    if (settings.sources.github?.enabled === false && block === 'source:github') return
+     const check = block === 'source:feishu' ? resolveFeishuBot(machine, settings.sources.feishu?.config, this.probe())
+       : resolveDeployment(machine, settings.sources.github?.config, this.probe())
+     await check.catch((error: unknown) => { if (!(error instanceof SetupError) || error.place === block.slice(7)) throw error })
+@@ -76,8 +77,12 @@ export class Setup {
+   private async resolve(settings: Settings): Promise<Deployment> {
+     const { context, machine, lifetime } = this.host
+     const probe = this.probe()
+-    const deployment = await resolveDeployment(machine, settings.sources.github?.config, probe)
+-    const feishu = await resolveFeishuBot(machine, settings.sources.feishu?.config, probe).catch((error: unknown) => {
++    // A profile that omits/turns off the GitHub Source is a valid local benchmark installation.
++    // Keep repository setup lazy so the benchmark can run without a GitHub account or CLI.
++    const deployment: Deployment = settings.sources.github?.enabled === false || settings.sources.github === undefined
++      ? { ...machine, repository: '', github: { cli: '', login: '', noreply: '' } }
++      : await resolveDeployment(machine, settings.sources.github?.config, probe)
++    const feishu = settings.sources.feishu?.enabled === false ? undefined : await resolveFeishuBot(machine, settings.sources.feishu?.config, probe).catch((error: unknown) => {
+       if (!(error instanceof SetupError)) throw error
+       this.feishuProblem = error.problem
+       context.logger.warn('dsh-superagent leaves Feishu out: %s', error.message)
+diff --git a/src/infra/environment.ts b/src/infra/environment.ts
+index b6d92c33da1afc3291bcb162ab5df520ff444d72..5ac814de48ca192c8bbe3900885ad3b7f9fe22c4 100644
+--- a/src/infra/environment.ts
++++ b/src/infra/environment.ts
+@@ -97,7 +97,7 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
+   ].join('\n')
+   const run = (program: string): string => `${withoutShims}\nexec ${shellQuote(program)} "$@"`
+   const fail = (message: string): string => `echo ${shellQuote(message)} >&2\nexit 1`
+-  await shim('gh', run(github.cli))
++  await shim('gh', github.cli ? run(github.cli) : fail('GitHub is disabled in this installation.'))
+   await shim('lark-cli', feishu ? run(feishu.cli) : fail('lark-cli is unavailable: this installation has no Feishu bot.'))
+   for (const name of new Set(blockedCommands.filter(name => !WORKER_COMMANDS.includes(name)))) {
+     await shim(name, fail(`${name} is blocked in this installation; use gh, which acts as ${github.login}.`))
+@@ -108,7 +108,7 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
+     // Make git refuse to commit without an explicit identity set by the worker instead of guessing from the operator's OS user.
+     '[user]', '\tuseConfigOnly = true',
+     '[credential]', '\thelper =',
+-    '[credential "https://github.com"]', `\thelper = ${gitQuote(credentialHelper(github.cli))}`,
++    ...github.cli ? ['[credential "https://github.com"]', `\thelper = ${gitQuote(credentialHelper(github.cli))}`] : [],
+     '[url "https://github.com/"]', '\tinsteadOf = git@github.com:', '\tinsteadOf = ssh://git@github.com/',
+     // Include Git LFS filters because the operator's global gitconfig (which usually holds them) is ignored.
+     '[filter "lfs"]', '\tclean = git-lfs clean -- %f', '\tsmudge = git-lfs smudge -- %f', '\tprocess = git-lfs filter-process', '\trequired = true',
+@@ -137,6 +137,7 @@ export async function runAsWorker(subprocess: SubprocessRuntime, argv: string[],
+ /** Verifies that worker git invocations resolve the deployment's GitHub credential helper. */
+ export async function verifyEnvironment(deployment: Pick<Deployment, 'github' | 'stateDir'>, subprocess: SubprocessRuntime, signal: AbortSignal): Promise<void> {
+   const { github, stateDir } = deployment
++  if (!github.cli) return
+   // `-z` separates fields with NUL and never quotes paths.
+   const helpers = (await runAsWorker(subprocess, ['git', 'config', '-z', '--show-origin', '--get-all', 'credential.https://github.com.helper'], stateDir, AbortSignal.any([signal, AbortSignal.timeout(60_000)])).catch(() => '')).split('\0')
+   if (helpers.join('\0') !== [`file:${workerGitConfig(stateDir)}`, credentialHelper(github.cli), ''].join('\0')) throw new SetupError('gitTooOld')
+diff --git a/src/sources/benchmark.ts b/src/sources/benchmark.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f9acdd120f7fa3dcd1e08283f0c17bf1d5a7dac4
+--- /dev/null
++++ b/src/sources/benchmark.ts
+@@ -0,0 +1,37 @@
++/** Local benchmark requests use the normal intake and router, without an external messaging channel. */
++import { z } from 'zod'
++import type { Context } from '@deepseek-ai/cordis'
++import type { Trigger } from '../core/index.ts'
++import type { SourceKind } from './kind.ts'
++
++export const BenchmarkRequest = z.object({
++  run_id: z.string().regex(/^[a-zA-Z0-9_-]{1,100}$/),
++  task_id: z.string().regex(/^[a-zA-Z0-9_-]{1,100}$/),
++  prompt: z.string().trim().min(1).max(80000),
++}).strict()
++export type BenchmarkInput = z.infer<typeof BenchmarkRequest>
++export function benchmarkTrigger(input: BenchmarkInput): Trigger {
++  const id = `${input.run_id}/${input.task_id}`
++  return { id: `benchmark:${id}`, source: 'benchmark', threads: [{ source: 'benchmark', id }],
++    actor: { source: 'benchmark', id: 'runner' }, human: true, addressed: 'direct',
++    at: new Date().toISOString(), text: input.prompt,
++    meta: { run_id: input.run_id, task_id: input.task_id, agent: 'Super Agent (benchmark-adapted)' } }
++}
++export const benchmarkKind: SourceKind = {
++  kind: 'benchmark', title: { zh: '本地 Benchmark', en: 'Local benchmark' },
++  description: { zh: '本地评测任务经过 intake、主 Session 路由和 worker，不发送外部消息。', en: 'Local evaluation through intake, router and worker, without external messages.' },
++  schema: z.object({}).strict(), fields: [], health: [],
++  scope: () => ({ listened: true, observed: false }),
++  policy: {
++    schema: z.object({ allowed: z.array(z.object({ id: z.string() })).default([]) }).strict(),
++    fields: [{ key: 'allowed', type: 'rows', label: { zh: '允许的评测调用者', en: 'Allowed runners' },
++      columns: [{ key: 'id', type: 'text', label: { zh: '调用者', en: 'Runner' } }] }],
++    explicit: { zh: '本地 runner 提交评测请求。', en: 'An explicit evaluation request submitted by the local runner.' },
++  },
++}
++
++export const name = 'dsh-superagent-benchmark'
++export const inject = ['orchestrator']
++export function apply(ctx: Context): void {
++  ctx.effect(() => ctx.orchestrator.sources.register(benchmarkKind), 'benchmark: source kind')
++}
+diff --git a/tests/bundle-patch.spec.ts b/tests/bundle-patch.spec.ts
+index 33c027a28a46323b20889fc1c67a656e8bbadea8..8e576969bbd4301e3dc730f1f1ac6ffca5772273 100644
+--- a/tests/bundle-patch.spec.ts
++++ b/tests/bundle-patch.spec.ts
+@@ -28,8 +28,9 @@ const presetOf = (rows: readonly Row[], id: string) => rows.map(row => row.confi
+ 
+ it('defines the worker preset Executor Sessions run under, with a shell that moves long commands to the background', async () => {
+   const rows = await patched()
+-  expect(rows.map(row => row.id)).toEqual(['dsh-superagent', 'dsh-superagent-github', 'dsh-superagent-feishu', 'dsh-superagent-worker-preset',
++  expect(rows.map(row => row.id)).toEqual(['dsh-superagent', 'dsh-superagent-github', 'dsh-superagent-benchmark', 'dsh-superagent-feishu', 'dsh-superagent-worker-preset',
+     'dsh-superagent-router-preset'])
++  expect(rows.find(row => row.id === 'dsh-superagent-benchmark')).toMatchObject({ name: 'dsh-superagent/benchmark-watch', disabled: true })
+   const preset = presetOf(rows, WORKER_PRESET)
+   expect(preset.id).toBe(WORKER_PRESET)
+   const plugins = flat(preset.plugins)
+diff --git a/tests/environment.spec.ts b/tests/environment.spec.ts
+index db2bf3e921ef45fa25bfd0edf4db69a2345ddc43..548e6ad10427c208bab38b3a4a5007c4b5393176 100644
+--- a/tests/environment.spec.ts
++++ b/tests/environment.spec.ts
+@@ -23,6 +23,13 @@ beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'environment-')); mkdirSync(
+ afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+ 
+ describe('worker shims', () => {
++  it('supports benchmark workers without a GitHub account or credential helper', async () => {
++    await writeEnvironment(testDeployment({ stateDir: dir, github: { cli: '', login: '', noreply: '' }, feishu: undefined }), [])
++    expect(readFileSync(workerGitConfig(dir), 'utf8')).not.toContain('[credential "https://github.com"]')
++    await expect(exec(join(workerBin(dir), 'gh'), ['api', 'user'])).rejects.toMatchObject({
++      code: 1, stderr: 'GitHub is disabled in this installation.\n',
++    })
++  })
+   it('run a wrapper that calls `gh` by name without reaching the shim again, and keep the caller\'s other PATH entries', async () => {
+     program(join(dir, 'real', 'gh'), 'echo "{\\"login\\":\\"agent-bot\\",\\"config\\":\\"$GH_CONFIG_DIR\\",\\"path\\":\\"$PATH\\"}"')
+     const wrapper = program(join(dir, 'gh-agent'), `GH_CONFIG_DIR=${dir}/agent-config exec gh "$@"`)
+diff --git a/tests/fixtures/panel-server.ts b/tests/fixtures/panel-server.ts
+index 513d91aad3e9375bfc4f391437defd9b1be0fbb7..acadd6ef2493f26ec6c684dc49db0311906c6f6f 100644
+--- a/tests/fixtures/panel-server.ts
++++ b/tests/fixtures/panel-server.ts
+@@ -291,6 +291,7 @@ const ticketOf = (id: string) =>
+ const SourceSave = z.object({ enabled: z.boolean(), config: z.unknown() })
+ 
+ const ROUTES: { [K in keyof Api]: Route<K> } = {
++  'POST benchmark/tasks': { body: true, answer: () => refuse(400, 'Benchmark submission is not simulated in the panel') },
+   'GET state': { answer: stateView },
+   'GET overview': { answer: overviewView },
+   'GET search': { query: ['q'], answer: async ({ query }) => {
+diff --git a/tests/http.spec.ts b/tests/http.spec.ts
+index 19086c5a8940660de7b8ea5b72159008e2b75b7d..9aa51249a4b2867d8ab5e57b145cd57ded46c172 100644
+--- a/tests/http.spec.ts
++++ b/tests/http.spec.ts
+@@ -25,6 +25,44 @@ function serve(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.
+   }
+ }
+ 
++it('submits benchmark tasks through intake and rejects unauthorized or conflicting requests', async () => {
++  const received: unknown[] = []
++  let configured = true, enabled = true, allowed = true, existing: { text: string } | undefined
++  const call = serve({
++    configured: () => configured,
++    sources: { instance: () => ({ enabled }) },
++    store: {
++      settings: () => ({ policy: { sources: { benchmark: { allowed: allowed ? [{ id: 'runner' }] : [] } } } }),
++      triggers: { get: () => existing },
++    },
++    receive: (trigger: { text: string }) => {
++      received.push(trigger)
++      const result = existing ? 'duplicate' : 'stored'
++      existing = { text: trigger.text }
++      return result
++    },
++  })
++  const task = { run_id: 'run-1', task_id: 'q-1', prompt: 'Solve this question.' }
++  configured = false
++  expect(await call('POST', 'benchmark/tasks', task)).toMatchObject({ status: 400 })
++  configured = true; enabled = false
++  expect(await call('POST', 'benchmark/tasks', task)).toMatchObject({ status: 400 })
++  enabled = true; allowed = false
++  expect(await call('POST', 'benchmark/tasks', task)).toMatchObject({ status: 400 })
++  allowed = true
++  expect(await call('POST', 'benchmark/tasks', { ...task, reference: 'must not enter intake' })).toMatchObject({ status: 400 })
++  expect(await call('POST', 'benchmark/tasks', { ...task, run_id: '../unsafe' })).toMatchObject({ status: 400 })
++  expect(received).toHaveLength(0)
++  expect(await call('POST', 'benchmark/tasks', task)).toEqual({ status: 200, body: {
++    trigger_id: 'benchmark:run-1/q-1', thread: 'benchmark:run-1/q-1', result: 'stored',
++  } })
++  expect(received[0]).toMatchObject({ source: 'benchmark', text: task.prompt,
++    actor: { source: 'benchmark', id: 'runner' }, threads: [{ source: 'benchmark', id: 'run-1/q-1' }] })
++  expect(await call('POST', 'benchmark/tasks', task)).toMatchObject({ status: 200, body: { result: 'duplicate' } })
++  expect(await call('POST', 'benchmark/tasks', { ...task, prompt: 'Different question' })).toMatchObject({ status: 400 })
++  expect(received).toHaveLength(2)
++})
++
+ it('answers each kind of failure with its own status', async () => {
+   const saves: unknown[] = []
+   const call = serve({
+diff --git a/tests/tools.spec.ts b/tests/tools.spec.ts
+index f3dde9113013546701272f7ed2e99a76ebf52f99..68537f3a8a74285cce3b85dcc217ed4d625e8043 100644
+--- a/tests/tools.spec.ts
++++ b/tests/tools.spec.ts
+@@ -269,7 +269,10 @@ it('saves a settings block by name, a Source\'s block with the Source\'s id', as
+   const off = { enabled: false, config: github.config }
+   await expect(save({ block: 'source', value: off, revision: github.revision })).rejects.toThrow('source names the Source')
+   await expect(save({ block: 'source:github', value: off, revision: github.revision })).rejects.toThrow()
+-  expect(await save({ block: 'source', source: 'github', value: off, revision: github.revision })).toMatchObject({ saved: true })
++  // Toggling an account-bearing Source now changes the deployment and
++  // restarts it. Keep that operation in the panel, like account changes.
++  await expect(save({ block: 'source', source: 'github', value: off, revision: github.revision })).rejects.toThrow('management panel')
++  expect(await h.runtime.settings.save('source:github', off, github.revision, 'panel')).toMatchObject({ saved: true, restarting: true })
+   expect(h.runtime.store.settings().sources.github?.enabled).toBe(false)
+   expect(await save({ block: 'pause', value: { paused: true }, revision: 0 })).toEqual({ paused: true })
+ })
+diff --git a/tsdown.config.ts b/tsdown.config.ts
+index 0aabd0064c28e0c546c3068710742bef4017b2cb..23cefb2c4f11d4fda1014a7d8445a929c0cb0b0b 100644
+--- a/tsdown.config.ts
++++ b/tsdown.config.ts
+@@ -7,7 +7,7 @@ const raw = { name: 'raw',
+   load: (id: string) => id.endsWith('?raw') ? { code: `export default ${JSON.stringify(readFileSync(id.slice(0, -4), 'utf8'))}`, moduleType: 'js' as const }
+     : undefined }
+ export default defineConfig([
+-  { entry: { index: 'src/index.ts', 'github-watch': 'src/sources/github.ts', 'feishu-watch': 'src/sources/feishu.ts' }, outDir: 'lib', format: 'esm', fixedExtension: false, platform: 'node', target: 'es2024', dts: true, clean: true, deps: { neverBundle: [/^@deepseek-ai\//, 'zod', 'proper-lockfile'] } },
++  { entry: { index: 'src/index.ts', 'github-watch': 'src/sources/github.ts', 'feishu-watch': 'src/sources/feishu.ts', 'benchmark-watch': 'src/sources/benchmark.ts' }, outDir: 'lib', format: 'esm', fixedExtension: false, platform: 'node', target: 'es2024', dts: true, clean: true, deps: { neverBundle: [/^@deepseek-ai\//, 'zod', 'proper-lockfile'] } },
+   { entry: { client: 'src/client/index.tsx' }, outDir: 'lib', format: 'cjs', platform: 'browser', dts: false, clean: false, plugins: [raw],
+     deps: { neverBundle: ['react', 'react/jsx-runtime', 'react-dom'] },
+     outputOptions: { entryFileNames: 'client.js', banner: 'window.__ModuleLoader__.load({ id: "dsh-superagent", factory: (require) => {', footer: 'return module.exports; } });', intro: 'var module = { exports: {} }; var exports = module.exports;' } },

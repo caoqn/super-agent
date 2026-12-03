@@ -9,4 +9,4 @@ Adapter instructions: [GAIA](../../benchmarks/gaia/README.md), [MASBench](../../
 
 ## DSH benchmark service prerequisite
 
-The GAIA and MASBench adapters require the evaluation service's HTTP API, including `POST /benchmark/tasks`, ticket/thread inspection, and ticket cancellation. The pinned official DSH source alone does not include this project-specific benchmark bridge. Use an external runtime with that bridge installed; cloning the official repository alone is insufficient. This repository packages the Python adapters, not the runtime bridge or credentials.
+The GAIA and MASBench adapters require `POST /orchestrator/api/benchmark/tasks`, ticket/thread inspection, and ticket cancellation. The pinned official DSH source alone does not include the task-submission bridge. This repository now provides the [bridge patch, installer and setup guide](BRIDGE.md), including a credential-free profile template. Apply the patch to the pinned external runtime before building it. The official runtime, dependencies, datasets and credentials remain external.

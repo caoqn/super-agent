@@ -1,0 +1,16 @@
+# For a NEW dedicated DSH Web profile after installing the patched bundle.
+# Merge with an existing profile instead of replacing its configuration.
+# Replace stateDir with a fresh absolute directory before starting DSH.
+- id: webserver
+  config:
+    host: 127.0.0.1
+    port: 3082
+- id: dsh-superagent
+  config:
+    stateDir: /absolute/path/to/new-experiment/state
+- id: dsh-superagent-github
+  disabled: true
+- id: dsh-superagent-feishu
+  disabled: true
+- id: dsh-superagent-benchmark
+  disabled: false

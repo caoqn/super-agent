@@ -2,6 +2,11 @@ method: super_agent
 repository: https://github.com/deepseek-ai/dsh-superagent-prototype
 commit: 8c32a9dc5d72c033816c6a8110b37f40cf94fba4
 runtime: external
+benchmark_bridge:
+  patch: methods/super_agent/patches/benchmark-bridge.patch
+  lock: methods/super_agent/bridge-lock.json
+  installer: methods/super_agent/apply_bridge.py
+  setup: methods/super_agent/BRIDGE.md
 adapters:
   gaia: benchmarks/gaia/adapters/super_agent/adapter.py
   masbench: benchmarks/masbench/adapters/super_agent/adapter.py
